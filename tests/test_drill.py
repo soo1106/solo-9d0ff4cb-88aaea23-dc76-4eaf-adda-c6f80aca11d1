@@ -239,7 +239,202 @@ async def test_logs_rejected_immediately_after_outage(env):
     assert d["phase"] == "succeeded"
 
 
-async def test_config_validation_and_unknown_host(env):
+async def test_slot_capacity_never_exceeded_under_contention(env):
+    """多场演练共用卷：同时真正落盘的日志上限为 2 笔（API 状态可见空位视图）。"""
+    client = env["client"]
+    manager = env["manager"]
+
+    async def start(config: dict, logs: dict[str, list[tuple[str, str]]]) -> str:
+        return await _create_and_run(client, config, logs)
+
+    base = {
+        "flush_delay_seconds": 1.0,  # 足够慢，确保多场演练在同一时刻争抢空位
+        "shutdown_ack_delay_seconds": 0.1,
+        "storage_ack_delay_seconds": 0.1,
+        "ups_remaining_seconds": 12.0,
+        "late_ack_delay_seconds": 0.2,
+        "hosts": {},
+    }
+    logs = {"h1": [("INFO", "竞争-1"), ("INFO", "竞争-2")], "h2": [("INFO", "竞争-3")]}
+    ids = [await start(base, logs) for _ in range(3)]
+
+    max_seen = 0
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 15
+    while loop.time() < deadline:
+        snap = manager.scheduler.snapshot()
+        max_seen = max(max_seen, snap["active_count"])
+        assert snap["active_count"] <= 2, snap
+        if all(
+            [
+                (await client.get(f"/api/drills/{did}")).json()["terminal"]
+                for did in ids
+            ]
+        ):
+            break
+        await asyncio.sleep(0.01)
+    assert max_seen == 2  # 确实用满了 2 个空位
+
+    # 卷上 3 场演练 × 3 条日志全部写完（容量限制只限并发，不丢日志）
+    for did in ids:
+        d = (await client.get(f"/api/drills/{did}")).json()
+        assert d["phase"] == "succeeded", json.dumps(d["events"], ensure_ascii=False)[:800]
+        assert sum(h["persisted_log_count"] for h in d["hosts"].values()) == 3
+        vd = (await client.get(f"/api/drills/{did}/volume/logs")).json()
+        assert vd["record_count"] == 3
+        assert d["volume_slots"]["capacity"] == 2
+        assert d["volume_slots"]["max_active_observed"] <= 2
+    assert (await client.get("/api/volume/slots")).json()["capacity"] == 2
+
+
+async def test_short_window_gets_slot_by_edf_and_keeps_slot_through_outage(env):
+    """短供电窗口的演练后排队，但凭 EDF 先拿空位；落盘途中供电耗尽，
+    占位不提前释放，日志仍真实写完，排队时间计入 UPS 时限。"""
+    client = env["client"]
+    manager = env["manager"]
+
+    # 一场长窗口演练先占满 2 个空位；短窗口演练稍后排队。
+    long_cfg = {
+        "flush_delay_seconds": 1.0,
+        "shutdown_ack_delay_seconds": 0.1,
+        "storage_ack_delay_seconds": 0.1,
+        "ups_remaining_seconds": 30.0,
+        "late_ack_delay_seconds": 0.2,
+        "hosts": {},
+    }
+    long_id = await _create_and_run(
+        client, long_cfg,
+        {"h1": [("INFO", "长-A1"), ("INFO", "长-A2")], "h2": [("INFO", "长-B1")]},
+    )
+    short_cfg = {
+        "flush_delay_seconds": 1.2,
+        "shutdown_ack_delay_seconds": 0.1,
+        "storage_ack_delay_seconds": 0.1,
+        "ups_remaining_seconds": 1.0,
+        "late_ack_delay_seconds": 0.2,
+        "hosts": {},
+    }
+    await asyncio.sleep(0.05)
+    short_id = await _create_and_run(
+        client, short_cfg,
+        {"h1": [("WARN", "短-C1")], "h2": [("WARN", "短-C2")]},
+    )
+
+    # 抽查短窗口演练状态：获准空位时 UPS 已所剩无几（排队计入时限）。
+    granted = None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 6
+    while loop.time() < deadline:
+        d = (await client.get(f"/api/drills/{short_id}")).json()
+        for host in d["hosts"].values():
+            for rec in host["logs"]:
+                slot = rec["slot"]
+                if slot["state"] in ("writing", "persisted"):
+                    granted = slot
+                    break
+            if granted:
+                break
+        if granted:
+            break
+        await asyncio.sleep(0.005)
+    assert granted is not None, "短窗口演练始终没拿到空位"
+    assert granted["waited_seconds"] >= 0.5, granted
+    assert granted["ups_remaining_seconds_at_grant"] < 0.2, granted
+
+    # 等到终判：短窗口演练失败（UPS 耗尽），但日志在超时后仍写完。
+    d = await _wait_terminal(client, short_id, timeout=10)
+    assert d["phase"] == "failed"
+    assert "ups_exhausted" == d["failure_reason"]
+    assert d["hosts"]["h1"]["waiting_slot_count"] == 0
+    # 终判后仍在写的日志：给出额外 3 秒让占位写入自然完成。
+    for _ in range(6):
+        await asyncio.sleep(0.5)
+        d = (await client.get(f"/api/drills/{short_id}")).json()
+        if sum(h["persisted_log_count"] for h in d["hosts"].values()) == 2:
+            break
+    assert sum(h["persisted_log_count"] for h in d["hosts"].values()) == 2, json.dumps(
+        d["events"], ensure_ascii=False
+    )[:1200]
+    # 占位时长包含排队等待 + 落盘延迟
+    for host in d["hosts"].values():
+        for rec in host["logs"]:
+            assert rec["slot"]["state"] == "persisted"
+            assert rec["slot"]["held_seconds"] >= rec["flush_delay_seconds"] - 0.02
+    # 超时后写入的日志确实以终判时间之后的时间戳落盘
+    late_events = [
+        e for e in d["events"]
+        if e["type"] == "log_persisted"
+        and (e["elapsed_seconds_since_outage"] or 0) > short_cfg["ups_remaining_seconds"]
+    ]
+    assert late_events, "未找到供电耗尽后才落盘的事件"
+
+    vd = (await client.get(f"/api/drills/{short_id}/volume/logs")).json()
+    assert vd["record_count"] == 2
+    # 长窗口演练不受影响，最终仍成功。
+    dl = await _wait_terminal(client, long_id, timeout=15)
+    assert dl["phase"] == "succeeded"
+
+
+async def test_queued_while_expired_still_gets_slot_and_keeps_one_writing(env):
+    """只剩超时演练排队时，空位仍会分给它们；同一时刻最多 1 笔超时日志在写，
+    另一空位保持空闲，且超时日志都真实写完。"""
+    client = env["client"]
+    manager = env["manager"]
+    long_cfg = {
+        "flush_delay_seconds": 1.0,
+        "shutdown_ack_delay_seconds": 0.1,
+        "storage_ack_delay_seconds": 0.1,
+        "ups_remaining_seconds": 30.0,
+        "late_ack_delay_seconds": 0.2,
+        "hosts": {},
+    }
+    long_id = await _create_and_run(
+        client, long_cfg,
+        {"h1": [("INFO", "长-H1-1"), ("INFO", "长-H1-2")], "h2": [("INFO", "长-H2-1")]},
+    )
+    # 短窗口演练在长窗口已占满 2 位之后才排队（多等 0.1s 保证其截止时刻最晚）。
+    expired_cfg = {
+        "flush_delay_seconds": 0.9,
+        "shutdown_ack_delay_seconds": 0.1,
+        "storage_ack_delay_seconds": 0.1,
+        "ups_remaining_seconds": 0.8,
+        "late_ack_delay_seconds": 0.2,
+        "hosts": {},
+    }
+    await asyncio.sleep(0.1)
+    expired_id = await _create_and_run(
+        client, expired_cfg,
+        {"h1": [("ERROR", "超时-H1")], "h2": [("ERROR", "超时-H2")]},
+    )
+    assert (await _wait_terminal(client, expired_id, timeout=5))["phase"] == "failed"
+
+    max_expired_active = 0
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 10
+    saw_any_expired_writing = False
+    while loop.time() < deadline:
+        snap = manager.scheduler.snapshot()
+        expired_active = sum(
+            1 for item in snap["active"] if item["granted_while_expired"]
+        )
+        max_expired_active = max(max_expired_active, expired_active)
+        if expired_active:
+            saw_any_expired_writing = True
+        # 超时演练获准空位后，另一个空位应保持空闲（不得被超时日志占满）
+        if expired_active:
+            assert snap["active_count"] - expired_active <= 1 or not snap["pending"]
+        d = (await client.get(f"/api/drills/{expired_id}")).json()
+        if sum(h["persisted_log_count"] for h in d["hosts"].values()) == 2:
+            break
+        await asyncio.sleep(0.02)
+    assert max_expired_active == 1, "超时日志同时占位超过 1 笔"
+    assert saw_any_expired_writing
+    d = (await client.get(f"/api/drills/{expired_id}")).json()
+    assert sum(h["persisted_log_count"] for h in d["hosts"].values()) == 2
+    vd = (await client.get(f"/api/drills/{expired_id}/volume/logs")).json()
+    assert vd["record_count"] == 2
+    assert await _wait_terminal(client, long_id, timeout=15)
+
     client = env["client"]
     # UPS 必须为正
     r = await client.post("/api/drills", json={"ups_remaining_seconds": 0})

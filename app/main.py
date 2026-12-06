@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 from typing import Any
@@ -19,12 +20,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
 
-from .engine import ApiError, DrillManager
+from .engine import ApiError, DrillManager, now_iso
 from .schemas import DrillConfigIn, LogIn
 from .volume import VolumeStore
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 STATIC_DIR = BASE_DIR / "static"
+
+SLOT_CAPACITY = int(os.environ.get("VOLUME_SLOT_CAPACITY", "2"))
 
 # 一键场景预设：参数刻意取短时序，API 试跑十几秒内可见完整结局。
 SCENARIO_PRESETS: dict[str, dict[str, Any]] = {
@@ -86,6 +89,80 @@ SCENARIO_PRESETS: dict[str, dict[str, Any]] = {
             "h1": [("INFO", "主机 h1 日志 E-001：快速收尾一条")],
             "h2": [("INFO", "主机 h2 日志 E-001：快速收尾一条")],
         },
+    },
+    # 多场演练共用共享卷：演示 2 个空位的排队、EDF 优先、UPS 耗尽不腾位、
+    # 排队时间计入 UPS 时限。由 /api/scenarios/slot-contention/run 顺序启动 4 场演练。
+    "slot-contention": {
+        "description": "多场演练共用共享卷：同时只允许 2 笔日志落盘。短供电窗口演练"
+        "虽后排队，仍凭 EDF 先获空位，并在落盘途中供电耗尽（占位保持到实际写完）；"
+        "只剩超时演练排队时，空位仍会分给它们，超时日志继续写完；排队时间计入 UPS 时限。",
+        "multi": True,
+        "drills": [
+            {
+                "label": "long-a（长窗口，先占满 2 位）",
+                "delay_before_seconds": 0.0,
+                "config": {
+                    "flush_delay_seconds": 1.0,
+                    "shutdown_ack_delay_seconds": 0.15,
+                    "storage_ack_delay_seconds": 0.15,
+                    "ups_remaining_seconds": 8.0,
+                    "late_ack_delay_seconds": 0.5,
+                    "hosts": {},
+                },
+                "logs": {
+                    "h1": [("INFO", "长窗口 A-h1-1"), ("INFO", "长窗口 A-h1-2")],
+                    "h2": [("INFO", "长窗口 A-h2-1"), ("INFO", "长窗口 A-h2-2")],
+                },
+            },
+            {
+                "label": "long-b（长窗口，较早在排队）",
+                "delay_before_seconds": 0.05,
+                "config": {
+                    "flush_delay_seconds": 1.0,
+                    "shutdown_ack_delay_seconds": 0.15,
+                    "storage_ack_delay_seconds": 0.15,
+                    "ups_remaining_seconds": 8.0,
+                    "late_ack_delay_seconds": 0.5,
+                    "hosts": {},
+                },
+                "logs": {
+                    "h1": [("INFO", "长窗口 B-h1-1"), ("INFO", "长窗口 B-h1-2")],
+                    "h2": [("INFO", "长窗口 B-h2-1"), ("INFO", "长窗口 B-h2-2")],
+                },
+            },
+            {
+                "label": "short（短窗口，后排队但 EDF 先获空位）",
+                "delay_before_seconds": 0.05,
+                "config": {
+                    "flush_delay_seconds": 1.2,
+                    "shutdown_ack_delay_seconds": 0.1,
+                    "storage_ack_delay_seconds": 0.1,
+                    "ups_remaining_seconds": 1.0,
+                    "late_ack_delay_seconds": 0.5,
+                    "hosts": {},
+                },
+                "logs": {
+                    "h1": [("WARN", "短窗口 C-h1：落盘途中供电耗尽")],
+                    "h2": [("WARN", "短窗口 C-h2：落盘途中供电耗尽")],
+                },
+            },
+            {
+                "label": "expired（更短窗口，排到超时后才获空位）",
+                "delay_before_seconds": 0.05,
+                "config": {
+                    "flush_delay_seconds": 0.9,
+                    "shutdown_ack_delay_seconds": 0.1,
+                    "storage_ack_delay_seconds": 0.1,
+                    "ups_remaining_seconds": 0.8,
+                    "late_ack_delay_seconds": 0.5,
+                    "hosts": {},
+                },
+                "logs": {
+                    "h1": [("ERROR", "超时 D-h1：超时后仍写完")],
+                    "h2": [("ERROR", "超时 D-h2：超时后仍写完")],
+                },
+            },
+        ],
     },
 }
 
@@ -207,6 +284,14 @@ def create_app(manager: DrillManager | None = None) -> FastAPI:
         return manager.volume.read_drill(drill_id)
 
     @app.get(
+        "/api/volume/slots",
+        tags=["volume"],
+        summary="共享卷落盘空位实时视图（容量/在写/排队优先级）",
+    )
+    async def volume_slots() -> dict[str, Any]:
+        return manager.scheduler.snapshot()
+
+    @app.get(
         "/api/volume/files",
         tags=["volume"],
         summary="列出共享卷上的全部文件（真实文件系统视图）",
@@ -219,7 +304,11 @@ def create_app(manager: DrillManager | None = None) -> FastAPI:
     @app.get("/api/scenarios", tags=["scenarios"], summary="查看内置试跑场景")
     async def list_scenarios() -> dict[str, Any]:
         return {
-            name: {"description": spec["description"], "config": spec["config"]}
+            name: {
+                "description": spec["description"],
+                "config": spec.get("config"),
+                "drills": spec.get("drills"),
+            }
             for name, spec in SCENARIO_PRESETS.items()
         }
 
@@ -232,6 +321,8 @@ def create_app(manager: DrillManager | None = None) -> FastAPI:
                 "UNKNOWN_SCENARIO",
                 f"未知场景 {name!r}，可选: {sorted(SCENARIO_PRESETS)}",
             )
+        if preset.get("multi"):
+            return await _run_multi_scenario(preset)
         merged: dict[str, Any] = {**preset["config"], **(payload or {})}
         if payload and "hosts" in payload:
             merged["hosts"] = {**preset["config"]["hosts"], **payload["hosts"]}
@@ -242,6 +333,40 @@ def create_app(manager: DrillManager | None = None) -> FastAPI:
                 manager.submit_log(drill, host_id, LogIn(message=message, level=level))
         await manager.trigger_outage(drill)
         return manager.drill_dict(drill)
+
+    async def _run_multi_scenario(preset: dict[str, Any]) -> dict[str, Any]:
+        """顺序启动多场演练，演示共享卷空位竞争（各场共用同一个卷）。"""
+        started: list[dict[str, Any]] = []
+        previous_start = 0.0
+        for spec in preset["drills"]:
+            delay = float(spec.get("delay_before_seconds", 0.0))
+            await asyncio.sleep(max(0.0, delay - previous_start))
+            previous_start = delay
+            config = _parse_config(spec["config"])
+            drill = manager.create_drill(config)
+            for host_id, entries in spec["logs"].items():
+                for level, message in entries:
+                    manager.submit_log(drill, host_id, LogIn(message=message, level=level))
+            await manager.trigger_outage(drill)
+            started.append(
+                {
+                    "label": spec["label"],
+                    "id": drill.id,
+                    "ups_remaining_seconds": config.ups_remaining_seconds,
+                    "flush_delay_seconds": config.flush_delay_seconds,
+                    "accepted_log_count": sum(
+                        len(h.logs) for h in drill.hosts.values()
+                    ),
+                }
+            )
+        return {
+            "scenario": "slot-contention",
+            "description": preset["description"],
+            "started_wall": now_iso(),
+            "drills": started,
+            "volume_slots": manager.scheduler.snapshot(),
+            "poll": "GET /api/drills 列表、GET /api/drills/{id}、GET /api/volume/slots",
+        }
 
     return app
 

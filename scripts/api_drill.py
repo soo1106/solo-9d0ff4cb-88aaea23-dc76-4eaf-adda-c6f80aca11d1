@@ -9,6 +9,7 @@
   python3 scripts/api_drill.py normal [--base http://127.0.0.1:8000]
   python3 scripts/api_drill.py lost-contact
   python3 scripts/api_drill.py storage-timeout
+  python3 scripts/api_drill.py slot-contention
   python3 scripts/api_drill.py all
 也可用环境变量 API_BASE 指定地址。
 """
@@ -266,14 +267,157 @@ def run_scenario(name: str, base: str) -> bool:
     return passed
 
 
+def run_slot_contention(base: str) -> bool:
+    """多场演练共用共享卷：容量 2、EDF 优先、UPS 耗尽不腾位、超时日志仍写。"""
+    line()
+    print("场景: slot-contention — 多场演练共用共享卷（2 个落盘空位）")
+    print(f"地址: {base}")
+    line("-")
+    status, health = call("GET", "/healthz", base=base)
+    if status != 200:
+        print(f"[FATAL] API 不可达: HTTP {status}，请先启动服务")
+        return False
+    print(f"[1/5] 健康检查 OK: {health}")
+
+    status, started = call("POST", "/api/scenarios/slot-contention/run", base=base)
+    if status != 200:
+        print(f"[FATAL] 启动多场演练失败 HTTP {status}: {started}")
+        return False
+    drills = started["drills"]
+    print(f"[2/5] 已启动 {len(drills)} 场演练（共用同一共享卷）:")
+    for item in drills:
+        print(f"      {item['id']}  {item['label']}  UPS={item['ups_remaining_seconds']}s "
+              f"flush={item['flush_delay_seconds']}s logs={item['accepted_log_count']}")
+
+    max_active = 0
+    max_expired = 0
+    saw_expired_writing = False
+    samples = []
+    snap: dict[str, Any] = {}
+    deadline = time.time() + 30.0
+    finals: dict[str, Any] = {}
+    while time.time() < deadline:
+        status, snap = call("GET", "/api/volume/slots", base=base)
+        snap = snap if isinstance(snap, dict) else {}
+        if status == 200:
+            max_active = max(max_active, snap["active_count"])
+            expired_active = sum(
+                1 for item in snap["active"] if item.get("granted_while_expired")
+            )
+            max_expired = max(max_expired, expired_active)
+            if expired_active:
+                saw_expired_writing = True
+            samples.append(snap)
+        alive = True
+        for item in drills:
+            status, d = call("GET", f"/api/drills/{item['id']}", base=base)
+            if status == 200 and d["terminal"]:
+                finals[item["id"]] = d
+            else:
+                alive = False
+        if alive and not snap.get("pending_count") and not snap.get("active_count"):
+            break
+        time.sleep(0.1)
+    print(f"[3/5] 空位采样 {len(samples)} 次：在写峰值 {max_active}/2，"
+          f"超时日志同时占位峰值 {max_expired}（要求 ≤ 1），"
+          f"观察到超时日志占用空位 {saw_expired_writing}")
+
+    if len(finals) < len(drills):
+        print(f"[FATAL] 30s 内未全部终态，已终态 {len(finals)}/{len(drills)}")
+        return False
+    print("[4/5] 各场终态与排队/落盘情况:")
+    ok_all = True
+    for item in drills:
+        d = finals[item["id"]]
+        label = item["label"]
+        persisted = sum(h["persisted_log_count"] for h in d["hosts"].values())
+        accepted = sum(h["accepted_log_count"] for h in d["hosts"].values())
+        waited = sum(
+            r["slot"]["waited_seconds"] or 0.0
+            for h in d["hosts"].values() for r in h["logs"]
+        )
+        slot_grant = [
+            r["slot"]["ups_remaining_seconds_at_grant"]
+            for h in d["hosts"].values() for r in h["logs"]
+            if r["slot"].get("ups_remaining_seconds_at_grant") is not None
+        ]
+        print(f"      {d['id']}  {label}")
+        print(f"        phase={d['phase']:<9} 落盘 {persisted}/{accepted} 条  "
+              f"累计排队 {waited:.2f}s  获准时 UPS 剩余(min)="
+              f"{min(slot_grant) if slot_grant else '-'}")
+        ok_all &= persisted == accepted
+
+    # 短窗口演练：获准空位时 UPS 已接近耗尽、且在供电耗尽之后仍有日志落盘。
+    short = next((finals[i["id"]] for i in drills if i["label"].startswith("short")), None)
+    expired = next((finals[i["id"]] for i in drills if i["label"].startswith("expired")), None)
+    short_ok = False
+    if short is not None:
+        grants = [
+            (r["slot"]["waited_seconds"] or 0.0,
+             r["slot"]["ups_remaining_seconds_at_grant"])
+            for h in short["hosts"].values() for r in h["logs"]
+        ]
+        late = [
+            e for e in short["events"]
+            if e["type"] == "log_persisted"
+            and (e["elapsed_seconds_since_outage"] or 0) > short["config"]["ups_remaining_seconds"]
+        ]
+        short_ok = bool(grants) and min(g[1] for g in grants) < 0.2 and bool(late)
+        print(f"      短窗口: 排队 {min(g[0] for g in grants):.2f}s 后获位，"
+              f"获位时 UPS 剩余 {min(g[1] for g in grants):.2f}s，"
+              f"供电耗尽后仍落盘 {len(late)} 条 -> "
+              f"{'OK' if short_ok else 'FAIL'}")
+    expired_ok = False
+    if expired is not None:
+        persisted = sum(h["persisted_log_count"] for h in expired["hosts"].values())
+        accepted = sum(h["accepted_log_count"] for h in expired["hosts"].values())
+        expired_ok = (
+            expired["phase"] == "failed"
+            and persisted == accepted
+            and len(samples) > 0
+            and max_expired == 1
+        )
+        print(f"      超时场: 排到超时后仍获位并写完 {persisted}/{accepted} 条，"
+              f"同时占位≤1 -> {'OK' if expired_ok else 'FAIL'}")
+
+    # 卷上核对：每场都写了各自的 JSONL 文件。
+    status, files = call("GET", "/api/volume/files", base=base)
+    volume_ok = status == 200
+    for item in drills:
+        status, vd = call("GET", f"/api/drills/{item['id']}/volume/logs", base=base)
+        volume_ok &= status == 200 and vd["record_count"] == item["accepted_log_count"]
+    print(f"[5/5] 共享卷回读：{len(files.get('files', []))} 个文件；每个演练记录数核对 -> "
+          f"{'OK' if volume_ok else 'FAIL'}")
+
+    capacity_ok = max_active == 2 and all(s["capacity"] == 2 for s in samples)
+    print(f"      容量限制: 同时在写峰值 {max_active}/2 -> {'OK' if capacity_ok else 'FAIL'}；"
+          f"排队时间计入 UPS 时限（短窗口获位时已近耗尽）-> "
+          f"{'OK' if short_ok else 'FAIL'}")
+
+    passed = all([capacity_ok, short_ok, expired_ok, ok_all, volume_ok])
+    line("=")
+    print(f"场景 slot-contention: {'✅ PASS' if passed else '❌ FAIL'}")
+    line("=")
+    return passed
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="UPS 停机演练 API 试跑脚本")
-    parser.add_argument("scenario", choices=[*SCENARIOS, "all"], help="场景名或 all")
+    parser.add_argument(
+        "scenario",
+        choices=[*SCENARIOS, "slot-contention", "all"],
+        help="场景名或 all",
+    )
     parser.add_argument("--base", default=DEFAULT_BASE, help="API 基址（默认 $API_BASE 或 127.0.0.1:8000）")
     args = parser.parse_args(argv)
 
     names = list(SCENARIOS) if args.scenario == "all" else [args.scenario]
-    results = [(name, run_scenario(name, args.base)) for name in names]
+    results: list[tuple[str, bool]] = []
+    for name in names:
+        if name == "slot-contention":
+            results.append((name, run_slot_contention(args.base)))
+        else:
+            results.append((name, run_scenario(name, args.base)))
     print("\n汇总:")
     for name, ok in results:
         print(f"  {'PASS' if ok else 'FAIL'}  {name}")

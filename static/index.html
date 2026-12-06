@@ -70,6 +70,8 @@
   .badge { font-size:11px; padding:2px 9px; border-radius:999px; font-weight:700; border:1px solid var(--line); color:var(--muted);}
   .badge.accepting { color:var(--accent); border-color:var(--accent); }
   .badge.draining, .badge.shutting_down { color:var(--warn); border-color:var(--warn); }
+  .badge.waiting_slot { color:#fcd34d; border-color:#92400e; background:rgba(146,64,14,.12); }
+  .badge.writing_log { color:#67e8f9; border-color:#0e7490; background:rgba(14,116,144,.14); }
   .badge.confirmed { color:var(--ok); border-color:var(--ok); }
   .badge.unreachable { color:#fff; background:var(--bad); border-color:var(--bad); }
   .logs { margin:10px 0; max-height:230px; overflow:auto; display:flex; flex-direction:column; gap:6px; }
@@ -99,6 +101,18 @@
   .volfile .vh { background:var(--panel2); padding:9px 12px; font-size:12.5px; display:flex; gap:10px; align-items:center; flex-wrap:wrap;}
   .volfile pre { margin:0; padding:10px 12px; max-height:260px; overflow:auto; font-size:11.5px;
                  font-family:ui-monospace,SFMono-Regular,Menlo,monospace; color:#cbd5e1; background:var(--chip); }
+  .slotbox { display:flex; gap:10px; align-items:center; margin:12px 0 4px; }
+  .slotcount { font-size:12.5px; color:var(--muted); white-space:nowrap; }
+  .slots { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:8px; }
+  .slot { border:1px dashed var(--line); border-radius:9px; padding:7px 10px; font-size:11.5px; background:var(--chip); min-height:38px;}
+  .slot.busy { border-style:solid; border-color:#0e7490; }
+  .slot .who { font-weight:700; color:#67e8f9; }
+  .queue { display:flex; flex-direction:column; gap:6px; margin-top:4px; }
+  .qitem { display:flex; gap:8px; align-items:center; font-size:11.5px; background:var(--chip);
+           border:1px solid var(--line); border-radius:8px; padding:6px 9px; }
+  .qitem .pos { font-weight:700; color:var(--accent); min-width:22px; }
+  .qitem .ok { color:var(--ok); } .qitem .expired { color:var(--bad); }
+  .slotempty { color:var(--muted); font-size:12.5px; }
   .empty { color:var(--muted); font-size:13px; padding:14px; text-align:center; }
   .mono { font-family:ui-monospace,monospace; }
   .toolbar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
@@ -155,6 +169,10 @@
         <button onclick="runScenario('normal')"><b>✅ 正常停机</b><span>双主机落盘+回执 → 存储确认，UPS 内成功</span></button>
         <button onclick="runScenario('lost-contact')"><b>📵 失联超时</b><span>h2 失联，h1 照常收尾；UPS 耗尽判失败并列设备；迟到回执不改判</span></button>
         <button onclick="runScenario('storage-timeout')"><b>⏱️ 存储超时</b><span>主机全确认，存储回执慢于 UPS → 仅存储未确认</span></button>
+        <button onclick="runScenario('slot-contention')"><b>🗂️ 多场共用共享卷</b><span>2 个落盘空位 · 短窗口演练 EDF 先获位 · 落盘途中供电耗尽不腾位 · 超时日志写完</span></button>
+      </div>
+      <div class="btns">
+        <button class="ghost" onclick="openAll()">📚 打开全部演练列表</button>
       </div>
     </div>
 
@@ -186,6 +204,7 @@
                    onkeydown="if(event.key==='Enter')submitLog('h1')">
             <button onclick="submitLog('h1')">提交</button>
           </div>
+          <div class="muted" id="slotHint-h1" style="margin-top:6px"></div>
         </div>
         <div class="host" id="host-h2">
           <h3>🖥️ 日志主机 h2 <span class="badge" id="badge-h2">—</span></h3>
@@ -200,12 +219,30 @@
                    onkeydown="if(event.key==='Enter')submitLog('h2')">
             <button onclick="submitLog('h2')">提交</button>
           </div>
+          <div class="muted" id="slotHint-h2" style="margin-top:6px"></div>
         </div>
       </div>
 
       <div class="card">
         <h2>💾 共用存储（共享卷设备） <span class="tag" id="badge-storage">idle</span></h2>
         <div class="muted" id="meta-storage">闸门规则：两台日志主机都确认关机后才下发停机指令。</div>
+      </div>
+
+      <div class="card">
+        <h2>🗂️ 共享卷落盘空位
+          <span class="tag" id="slotSummary">容量 2</span>
+          <span class="spacer" style="flex:1"></span>
+          <span class="muted" id="slotPolicy"></span>
+        </h2>
+        <div class="slotbox">
+          <span class="slotcount" id="slotCount">在写 0 / 2 · 排队 0</span>
+        </div>
+        <div class="slots" id="slotActive"></div>
+        <div class="muted" style="margin-top:10px">排队（仍有供电优先、UPS 截止最早优先；仅超时演练排队时也照分空位）：</div>
+        <div class="queue" id="slotQueue"></div>
+        <div class="btns">
+          <button class="ghost" onclick="runScenario('slot-contention')">▶ 再跑一次多场演练</button>
+        </div>
       </div>
 
       <div class="grid cols" style="grid-template-columns:1fr 1fr">
@@ -293,18 +330,48 @@ async function submitLog(hostId) {
 async function runScenario(name) {
   try {
     const d = await api(`/api/scenarios/${name}/run`, {method:'POST'});
-    currentId = d.id; seenEvents = 0; lastPhase = null;
-    document.getElementById('drillId').textContent = d.id;
-    // 同步表单展示场景参数
-    const c = d.config;
-    document.getElementById('cfgFlush').value = c.flush_delay_seconds;
-    document.getElementById('cfgAck').value = c.shutdown_ack_delay_seconds;
-    document.getElementById('cfgStorageAck').value = c.storage_ack_delay_seconds;
-    document.getElementById('cfgUps').value = c.ups_remaining_seconds;
-    document.getElementById('cfgLostH1').checked = !!(c.hosts.h1 && c.hosts.h1.unreachable);
-    document.getElementById('cfgLostH2').checked = !!(c.hosts.h2 && c.hosts.h2.unreachable);
-    await refreshVolume();
+    if (d.drills) {
+      // 多场演练场景：返回 {drills:[...]}，打开第一场，其余可在演练列表切换。
+      currentId = d.drills[0].id; seenEvents = 0; lastPhase = null;
+      document.getElementById('drillId').textContent = `${d.drills.length} 场演练：` +
+        d.drills.map(x => x.label).join(' / ');
+      await openAll(true);
+    } else {
+      currentId = d.id; seenEvents = 0; lastPhase = null;
+      document.getElementById('drillId').textContent = d.id;
+      // 同步表单展示场景参数
+      const c = d.config;
+      document.getElementById('cfgFlush').value = c.flush_delay_seconds;
+      document.getElementById('cfgAck').value = c.shutdown_ack_delay_seconds;
+      document.getElementById('cfgStorageAck').value = c.storage_ack_delay_seconds;
+      document.getElementById('cfgUps').value = c.ups_remaining_seconds;
+      document.getElementById('cfgLostH1').checked = !!(c.hosts.h1 && c.hosts.h1.unreachable);
+      document.getElementById('cfgLostH2').checked = !!(c.hosts.h2 && c.hosts.h2.unreachable);
+      await refreshVolume();
+    }
   } catch (e) { alert('场景启动失败：' + e.message); }
+}
+
+let drillList = [];
+
+async function openAll(silent) {
+  try {
+    const d = await api('/api/drills');
+    drillList = d.drills;
+    if (!silent) {
+      // 在时间线卡片上方临时展示全部演练摘要
+      const lines = drillList.map(x =>
+        `${x.id}  ${x.phase.padEnd(9)} UPS ${x.ups_remaining_seconds}s  ` +
+        `受理 ${x.accepted_log_count} 已落盘 ${x.persisted_log_count}  ` +
+        `等位 ${x.slot_waiting_count} 在写 ${x.slot_writing_count}`);
+      alert('全部演练：\n' + (lines.join('\n') || '（暂无）'));
+    }
+  } catch (e) { alert('读取演练列表失败：' + e.message); }
+}
+
+function drillLabel(id) {
+  const found = drillList.find(x => x.id === id);
+  return found ? `${id.slice(-5)}（${found.phase}）` : id.slice(-5);
 }
 
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m])); }
@@ -312,11 +379,13 @@ function esc(s) { return String(s ?? '').replace(/[&<>"']/g, m => ({'&':'&amp;',
 function phaseLabel(p) { return {ready:'● 待机（市电正常）', outage:'⚡ 断电演练进行中', succeeded:'✅ 演练成功', failed:'❌ 演练失败'}[p] || p; }
 function hostBadgeClass(p, unrep) {
   if (p === 'confirmed') return 'confirmed';
-  if (unrep && (p === 'shutting_down' || p === 'draining')) return 'unreachable';
+  if (unrep && (p === 'shutting_down' || p === 'draining' || p === 'waiting_slot' || p === 'writing_log')) return 'unreachable';
   return p;
 }
 function hostBadgeText(h) {
   if (h.phase === 'confirmed') return '已确认关机';
+  if (h.phase === 'waiting_slot') return '等落盘空位…';
+  if (h.phase === 'writing_log') return '落盘中（已占位）';
   if (h.phase === 'draining') return '落盘中…';
   if (h.phase === 'shutting_down') return h.unreachable ? '失联·无回执' : '关机中…';
   return '受理日志中';
@@ -330,19 +399,69 @@ function renderHost(h) {
     `落盘延迟 ${h.flush_delay_seconds}s/条 · 回执延迟 ${h.ack_delay_seconds}s · ` +
     `已受理 ${h.accepted_log_count} / 已落盘 ${h.persisted_log_count}` +
     (h.confirmed_elapsed_seconds != null ? ` · 确认于 t+${h.confirmed_elapsed_seconds}s` : '');
+  const hint = document.getElementById('slotHint-' + h.id);
+  if (hint) {
+    const parts = [];
+    if (h.waiting_slot_count) parts.push(`⏳ ${h.waiting_slot_count} 笔在等位`);
+    if (h.writing_count) parts.push(`✍️ ${h.writing_count} 笔正在写（占位中）`);
+    if (h.slot_wait_seconds_total) parts.push(`累计排队 ${h.slot_wait_seconds_total}s`);
+    hint.textContent = parts.join(' · ');
+  }
   const box = document.getElementById('logs-' + h.id);
   if (!h.logs.length) { box.innerHTML = '<div class="empty">暂无日志</div>'; return; }
-  box.innerHTML = h.logs.slice().reverse().map(r => `
+  box.innerHTML = h.logs.slice().reverse().map(r => {
+    const s = r.slot || {};
+    let slotTag = '';
+    if (s.state === 'queued') slotTag = `<span class="persist-no">⏳ 等空位</span>`;
+    else if (s.state === 'writing') slotTag = `<span class="persist-no">✍️ 占位写入中</span>`;
+    else if (s.state === 'failed') slotTag = `<span style="color:var(--bad)">✗ 落盘失败</span>`;
+    else if (s.state === 'persisted') slotTag = `<span class="persist-yes">✓ 已落盘 ${esc(r.volume_path || '')}${s.held_seconds != null ? ` · 占位 ${s.held_seconds}s` : ''}</span>`;
+    return `
     <div class="logitem">
       <div class="meta">
         <span class="lv lv-${r.level}">${r.level}</span>
         <span>#${r.seq}</span>
         <span>${esc(r.accepted_wall.slice(11,23))}</span>
-        ${r.persisted
-          ? `<span class="persist-yes">✓ 已落盘 ${esc(r.volume_path || '')}</span>`
-          : `<span class="persist-no">⏳ 待落盘（${r.flush_delay_seconds}s）</span>`}
+        ${slotTag}
       </div>
       <div>${esc(r.message)}</div>
+    </div>`; }).join('');
+}
+
+function slotLabel(s) {
+  return `D ${s.drill_id.slice(-5)} · ${s.host_name} #${s.seq}`;
+}
+
+function renderSlots(d) {
+  const vs = d.volume_slots;
+  if (!vs) return;
+  const cap = vs.capacity;
+  document.getElementById('slotSummary').textContent = `容量 ${cap}`;
+  document.getElementById('slotPolicy').textContent = `排队计入 UPS 时限 · 写入成功/失败才腾位`;
+  document.getElementById('slotCount').textContent =
+    `在写 ${vs.active_count} / ${cap} · 排队 ${vs.pending_count} · 累计放行 ${vs.granted_total}`;
+  const active = document.getElementById('slotActive');
+  const cells = [];
+  for (let i = 0; i < cap; i++) {
+    const s = vs.active[i];
+    if (s) {
+      cells.push(`<div class="slot busy"><span class="who">${esc(slotLabel(s))}</span><br>
+        UPS 剩余 ${s.ups_remaining_seconds == null ? '—' : s.ups_remaining_seconds.toFixed(2) + 's'}
+        ${s.alive ? '<span class="ok">供电中</span>' : '<span class="expired">已超时（仍在写）</span>'}
+        · 占位 ${s.held_seconds == null ? '—' : s.held_seconds.toFixed(2) + 's'}</div>`);
+    } else {
+      cells.push(`<div class="slot"><span class="slotempty">空位 ${i + 1}（空闲）</span></div>`);
+    }
+  }
+  active.innerHTML = cells.join('');
+  const q = document.getElementById('slotQueue');
+  if (!vs.pending.length) { q.innerHTML = '<div class="slotempty" style="padding:4px 2px">无演练在排队</div>'; return; }
+  q.innerHTML = vs.pending.map(s => `
+    <div class="qitem">
+      <span class="pos">${s.queue_position}</span>
+      <span>${esc(slotLabel(s))}</span>
+      <span class="${s.alive ? 'ok' : 'expired'}">${s.alive ? '有电 · UPS ' + s.ups_remaining_seconds.toFixed(2) + 's' : '已超时 · 排到后仍会写'}</span>
+      <span class="muted">已等 ${s.wait_seconds.toFixed(2)}s</span>
     </div>`).join('');
 }
 
@@ -433,6 +552,10 @@ async function refresh() {
   if (!currentId) return;
   try { render(await api(`/api/drills/${currentId}`)); }
   catch (e) { console.warn(e); }
+  try {
+    const vs = await api('/api/volume/slots');
+    renderSlots({volume_slots: vs});
+  } catch (e) { console.warn(e); }
 }
 
 async function health() {

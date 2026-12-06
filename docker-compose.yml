@@ -13,6 +13,8 @@ services:
     environment:
       # 容器内共享卷路径；app/volume.py 在此目录下按 drills/<id>/<host>.jsonl 落盘
       SHARED_VOLUME_DIR: /data/shared
+      # 多场演练共用卷时，同时真正落盘的日志上限（默认 2）
+      VOLUME_SLOT_CAPACITY: "2"
       HOST: 0.0.0.0
       PORT: "8000"
     volumes:

@@ -14,12 +14,17 @@ Drill.phase:
 2. 每台主机的收尾协程：先按受理顺序、以 ``flush_delay_seconds`` 为每条延迟
    把已受理日志逐条写入共享卷（真实 JSONL + fsync）；全部落盘后才下发
    关机指令；可达主机再等 ``ack_delay_seconds`` 收到回执并置 confirmed。
-3. 两台主机都 confirmed 后，编排器才下发共享存储停机指令；存储经
+3. 多场演练共用同一个卷，落盘空位由 ``VolumeSlotScheduler`` 统一分配：
+   同时真正落盘的日志最多 ``slot_capacity`` 笔（默认 2）。每笔日志从开始
+   模拟落盘延迟起就占位，真实写入成功或失败才释放；演练终判或 UPS 耗尽
+   都不会提前腾位。排队严格按“仍有供电优先 + UPS 截止最早优先（EDF）”，
+   只有超时演练在排队时仍会分配空位；排队时间照常消耗 UPS 时限。
+4. 两台主机都 confirmed 后，编排器才下发共享存储停机指令；存储经
    ``storage_ack_delay_seconds`` 后确认；全部确认则 succeeded。
-4. UPS 看门狗在 ``ups_remaining_seconds`` 后无条件终判 failed，
+5. UPS 看门狗在 ``ups_remaining_seconds`` 后无条件终判 failed，
    ``unconfirmed_devices`` 列出所有未确认关机的设备
    （失联主机 + 尚未收到指令/回执的存储）。
-5. 终判后到达的任何回执只记入 ``late_receipts`` 与事件流，绝不回改状态
+6. 终判后到达的任何回执只记入 ``late_receipts`` 与事件流，绝不回改状态
    或结论；编排器也不会再下发任何停机指令。
 """
 
@@ -33,6 +38,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from .scheduler import SlotRequest, VolumeSlotScheduler
 from .schemas import DrillConfigIn, HostConfigIn, LogIn
 from .volume import VolumeStore
 
@@ -49,8 +55,16 @@ PHASE_FAILED = "failed"
 # 设备/主机阶段
 HOST_ACCEPTING = "accepting"
 HOST_DRAINING = "draining"
+HOST_WAITING_SLOT = "waiting_slot"   # 已受理日志在等共享卷落盘空位
+HOST_WRITING_LOG = "writing_log"     # 已拿到空位，正在模拟落盘延迟/真实写入
 HOST_SHUTTING_DOWN = "shutting_down"
 HOST_CONFIRMED = "confirmed"
+
+# 单条日志的落盘空位状态
+SLOT_QUEUED = "queued"
+SLOT_WRITING = "writing"
+SLOT_PERSISTED = "persisted"
+SLOT_FAILED = "failed"
 
 STORAGE_IDLE = "idle"          # 尚未收到停机指令（主机未全部确认）
 STORAGE_COMMANDED = "commanded"  # 已下发指令，等待回执
@@ -109,6 +123,14 @@ class LogRecord:
     persisted_wall: str | None = None
     elapsed_persisted: float | None = None
     volume_path: str | None = None
+    slot_state: str | None = None
+    slot_granted_wall: str | None = None
+    slot_waited_seconds: float | None = None
+    slot_ups_remaining_at_grant: float | None = None
+    slot_held_seconds: float | None = None
+    slot_released_wall: str | None = None
+    slot_release_reason: str | None = None
+    write_error: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -122,6 +144,16 @@ class LogRecord:
             "persisted_wall": self.persisted_wall,
             "elapsed_seconds_since_outage": self.elapsed_persisted,
             "volume_path": self.volume_path,
+            "slot": {
+                "state": self.slot_state,
+                "granted_wall": self.slot_granted_wall,
+                "waited_seconds": self.slot_waited_seconds,
+                "ups_remaining_seconds_at_grant": self.slot_ups_remaining_at_grant,
+                "held_seconds": self.slot_held_seconds,
+                "released_wall": self.slot_released_wall,
+                "release_reason": self.slot_release_reason,
+            },
+            "write_error": self.write_error,
         }
 
     def volume_record(self, drill_id: str) -> dict[str, Any]:
@@ -164,6 +196,13 @@ class HostState:
             "ack_delay_seconds": self.ack_delay_seconds,
             "accepted_log_count": len(self.logs),
             "persisted_log_count": sum(1 for r in self.logs if r.persisted),
+            "waiting_slot_count": sum(
+                1 for r in self.logs if r.slot_state == SLOT_QUEUED
+            ),
+            "writing_count": sum(1 for r in self.logs if r.slot_state == SLOT_WRITING),
+            "slot_wait_seconds_total": round(
+                sum(r.slot_waited_seconds or 0.0 for r in self.logs), 3
+            ),
             "shutdown_command_wall": self.shutdown_command_wall,
             "shutdown_command_elapsed_seconds": self.shutdown_command_elapsed,
             "confirmed_wall": self.confirmed_wall,
@@ -224,14 +263,20 @@ class Drill:
     storage_task: asyncio.Task[None] | None = None
     host_tasks: list[asyncio.Task[None]] = field(default_factory=list)
     late_tasks: list[asyncio.Task[None]] = field(default_factory=list)
+    slot_requests: list[SlotRequest] = field(default_factory=list)
     _event_seq: itertools.count = field(default_factory=itertools.count)
 
 
 class DrillManager:
-    """管理全部演练实例及其后台协程（单进程、单事件循环）。"""
+    """管理全部演练实例及其后台协程（单进程、单事件循环）。
 
-    def __init__(self, volume: VolumeStore):
+    所有演练共用一个 ``VolumeStore``，落盘空位由同一个
+    ``VolumeSlotScheduler`` 跨演练统一分配。
+    """
+
+    def __init__(self, volume: VolumeStore, slot_capacity: int = 2):
         self.volume = volume
+        self.scheduler = VolumeSlotScheduler(capacity=slot_capacity)
         self.drills: dict[str, Drill] = {}
 
     # ------------------------------------------------------------------ 基础
@@ -255,6 +300,18 @@ class DrillManager:
                 ),
                 "unconfirmed_count": len(d.unconfirmed_devices),
                 "ups_remaining_seconds": round(self.ups_remaining(d), 3),
+                "slot_waiting_count": sum(
+                    1
+                    for h in d.hosts.values()
+                    for r in h.logs
+                    if r.slot_state == SLOT_QUEUED
+                ),
+                "slot_writing_count": sum(
+                    1
+                    for h in d.hosts.values()
+                    for r in h.logs
+                    if r.slot_state == SLOT_WRITING
+                ),
             }
             for d in self.drills.values()
         ]
@@ -485,38 +542,18 @@ class DrillManager:
             for record in host.logs:
                 if record.persisted:
                     continue
-                await asyncio.sleep(record.flush_delay_seconds)
-                path = await asyncio.to_thread(
-                    self.volume.append_record,
-                    drill.id,
-                    host.id,
-                    record.volume_record(drill.id),
-                )
-                record.persisted = True
-                record.persisted_wall = now_iso()
-                record.elapsed_persisted = self._elapsed(drill)
-                record.volume_path = str(path.relative_to(self.volume.root))
-                self.add_event(
-                    drill,
-                    "log_persisted",
-                    f"{host.name} 日志 #{record.seq} 已落盘：{record.volume_path}",
-                    {
-                        "host_id": host.id,
-                        "seq": record.seq,
-                        "path": record.volume_path,
-                        "message": record.message,
-                    },
-                    elapsed=record.elapsed_persisted,
-                )
+                await self._persist_with_slot(drill, host, record)
 
             # 2) 日志全部落盘后才关机。
+            failed_logs = sum(1 for r in host.logs if r.slot_state == SLOT_FAILED)
             host.phase = HOST_SHUTTING_DOWN
             host.shutdown_command_wall = now_iso()
             host.shutdown_command_elapsed = self._elapsed(drill)
+            suffix = f"（{failed_logs} 条写入失败，其余已落盘）" if failed_logs else ""
             self.add_event(
                 drill,
                 "host_shutdown_command",
-                f"日志已全部落盘，向 {host.name} 下发关机指令"
+                f"日志收尾结束{suffix}，向 {host.name} 下发关机指令"
                 f"（模拟回执延迟 {host.ack_delay_seconds:g}s，失联={host.unreachable}）。",
                 {
                     "host_id": host.id,
@@ -550,6 +587,157 @@ class DrillManager:
                 f"{host.name} 收尾协程异常: {exc!r}",
                 {"host_id": host.id, "error": repr(exc)},
             )
+
+    async def _persist_with_slot(
+        self, drill: Drill, host: HostState, record: LogRecord
+    ) -> None:
+        """占一个共享卷空位 → 原设定落盘延迟 → 真实追加 → 成功/失败才释放。
+
+        占位从**开始模拟落盘延迟**时算起；排队时间照常消耗 UPS 时限。
+        演练终判后日志仍会继续写完，空位只在真实写入结束后释放
+        （``held_seconds`` 含排队等待 + 落盘延迟；落盘延迟本身从获准开始计）。
+        """
+        req = SlotRequest(
+            drill_id=drill.id,
+            host_id=host.id,
+            host_name=host.name,
+            seq=record.seq,
+            deadline_mono=drill.deadline_mono,
+            deadline_wall=drill.deadline_wall,
+            payload=record,
+        )
+        record.slot_state = SLOT_QUEUED
+        drill.slot_requests.append(req)
+
+        # 2) 排队阶段：主机处于“等位”，每次排队位次变化记一条事件。
+        await self.scheduler.register(req)  # 先登记，状态 API 立即可见排队位次
+        announced_position = self.scheduler.queue_position(req)
+        self.add_event(
+            drill,
+            "volume_slot_queued",
+            f"{host.name} 日志 #{record.seq} 排队等共享卷落盘空位"
+            f"（当前第 {announced_position} 位）。",
+            {"host_id": host.id, "seq": record.seq, "queue_position": announced_position},
+        )
+        if announced_position is not None:
+            host.phase = HOST_WAITING_SLOT
+        was_waiting = False
+        acquire_task = asyncio.create_task(self.scheduler.acquire(req))
+        try:
+            while True:
+                done, _ = await asyncio.wait({acquire_task}, timeout=0.1)
+                if done:
+                    break
+                position = self.scheduler.queue_position(req)
+                if position is not None:
+                    host.phase = HOST_WAITING_SLOT
+                    if not was_waiting or position != announced_position:
+                        self.add_event(
+                            drill,
+                            "volume_slot_waiting",
+                            f"{host.name} 日志 #{record.seq} 仍在等位（当前第 {position} 位）；"
+                            f"UPS 剩余 {self.ups_remaining(drill):.2f}s。",
+                            {
+                                "host_id": host.id,
+                                "seq": record.seq,
+                                "queue_position": position,
+                                "ups_remaining_seconds": round(
+                                    self.ups_remaining(drill), 3
+                                ),
+                            },
+                        )
+                    was_waiting = True
+                    announced_position = position
+            acquire_task.result()  # 传播取消/异常
+        except asyncio.CancelledError:
+            if not acquire_task.done():
+                acquire_task.cancel()
+                await asyncio.gather(acquire_task, return_exceptions=True)
+            record.slot_state = SLOT_FAILED
+            record.write_error = "cancelled"
+            record.slot_released_wall = now_iso()
+            record.slot_release_reason = "cancelled"
+            raise
+
+        # 3) 拿到空位：从现在开始“占位”，UPS 是否已耗尽都不影响继续写。
+        host.phase = HOST_WRITING_LOG
+        record.slot_state = SLOT_WRITING
+        record.slot_granted_wall = req.granted_wall
+        record.slot_waited_seconds = round(req.wait_seconds(), 3)
+        record.slot_ups_remaining_at_grant = round(self.ups_remaining(drill), 3)
+        self.add_event(
+            drill,
+            "volume_slot_granted",
+            f"{host.name} 日志 #{record.seq} 获得共享卷空位"
+            f"（排队 {record.slot_waited_seconds:.2f}s，获准时 UPS 剩余 "
+            f"{record.slot_ups_remaining_at_grant:.2f}s），开始落盘。",
+            {
+                "host_id": host.id,
+                "seq": record.seq,
+                "waited_seconds": record.slot_waited_seconds,
+                "ups_remaining_seconds_at_grant": record.slot_ups_remaining_at_grant,
+                "alive_at_grant": req.is_alive(),
+            },
+            elapsed=self._elapsed(drill),
+        )
+
+        # 4) 占位期间：按原设定的落盘延迟模拟写入耗时。
+        #    注意：这里用 deadline 判断仅用于观测，绝不因 UPS 耗尽提前取消。
+        try:
+            await asyncio.sleep(record.flush_delay_seconds)
+            path = await asyncio.to_thread(
+                self.volume.append_record,
+                drill.id,
+                host.id,
+                record.volume_record(drill.id),
+            )
+        except asyncio.CancelledError:
+            await self.scheduler.release(req, reason="cancelled")
+            record.slot_state = SLOT_FAILED
+            record.write_error = "cancelled"
+            record.slot_released_wall = now_iso()
+            record.slot_release_reason = "cancelled"
+            raise
+        except Exception as exc:  # 真实写入失败也要腾位，并让本机剩余日志继续尝试
+            held = await self.scheduler.release(req, reason="failed")
+            record.slot_state = SLOT_FAILED
+            record.write_error = repr(exc)
+            record.slot_held_seconds = round(held, 3)
+            record.slot_released_wall = now_iso()
+            record.slot_release_reason = "failed"
+            self.add_event(
+                drill,
+                "log_persist_failed",
+                f"{host.name} 日志 #{record.seq} 落盘失败（已释放空位）：{exc!r}",
+                {"host_id": host.id, "seq": record.seq, "error": repr(exc)},
+            )
+            return
+
+        # 5) 真实写入成功：记录结果后才释放空位。
+        held = await self.scheduler.release(req, reason="persisted")
+        record.persisted = True
+        record.persisted_wall = now_iso()
+        record.elapsed_persisted = self._elapsed(drill)
+        record.volume_path = str(path.relative_to(self.volume.root))
+        record.slot_state = SLOT_PERSISTED
+        record.slot_held_seconds = round(held, 3)
+        record.slot_released_wall = now_iso()
+        record.slot_release_reason = "persisted"
+        self.add_event(
+            drill,
+            "log_persisted",
+            f"{host.name} 日志 #{record.seq} 已落盘：{record.volume_path}"
+            f"（占位 {held:.2f}s；其中排队等待 {record.slot_waited_seconds or 0.0:.2f}s）",
+            {
+                "host_id": host.id,
+                "seq": record.seq,
+                "path": record.volume_path,
+                "message": record.message,
+                "slot_held_seconds": round(held, 3),
+                "ups_remaining_seconds": round(self.ups_remaining(drill), 3),
+            },
+            elapsed=record.elapsed_persisted,
+        )
 
     async def _simulate_late_receipt(self, drill: Drill, host: HostState) -> None:
         """失联主机：等演练终判后，模拟一条姗姗来迟的关机回执。"""
@@ -700,6 +888,11 @@ class DrillManager:
                     detail = "断电后未进入收尾（异常）"
                 elif host.phase == HOST_DRAINING:
                     detail = "日志仍在落盘，尚未完成关机"
+                elif host.phase == HOST_WAITING_SLOT:
+                    queued = sum(1 for r in host.logs if r.slot_state == SLOT_QUEUED)
+                    detail = f"日志仍在排队等共享卷落盘空位（{queued} 笔），尚未关机"
+                elif host.phase == HOST_WRITING_LOG:
+                    detail = "日志已获得落盘空位，正在写入（占位持续到写入结束），尚未关机"
                 elif host.unreachable:
                     detail = "主机失联，供电窗口内未收到关机确认"
                 else:
@@ -711,6 +904,12 @@ class DrillManager:
                         "kind": "log_host",
                         "state": host.phase,
                         "detail": detail,
+                        "waiting_slot_count": sum(
+                            1 for r in host.logs if r.slot_state == SLOT_QUEUED
+                        ),
+                        "writing_count": sum(
+                            1 for r in host.logs if r.slot_state == SLOT_WRITING
+                        ),
                     }
                 )
         storage = drill.storage
@@ -770,6 +969,7 @@ class DrillManager:
             "elapsed_seconds_since_outage": self._elapsed(drill),
             "hosts": {hid: host.to_dict() for hid, host in drill.hosts.items()},
             "storage": drill.storage.to_dict(),
+            "volume_slots": self.scheduler.snapshot(),
             "unconfirmed_devices": drill.unconfirmed_devices,
             "late_receipts": drill.late_receipts,
             "events": [event.to_dict() for event in drill.events],
